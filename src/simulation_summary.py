@@ -1,26 +1,29 @@
-import datetime
+"""Read and write normalization and timing data from ROOT run summaries."""
+
 import math
+from array import array
+
+import numpy as np
 import ROOT
-from typing import List, Tuple
+
 from .term_logging import info, metric_box
 
+
+def _validate_eot(value: float) -> float:
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"EOT must be finite and positive, got {value}")
+    return value
+
+
 class SimulationSummary:
-    """Class to handle processing and analysis of simulation summary data"""
+    """Process run summaries and cache the total number of primary events."""
 
     def __init__(self, summary_dataframe):
-        """Initialize with a RDataFrame containing summary data"""
         self.RSummary = summary_dataframe
 
     @classmethod
     def read_eot_from_file(cls, summary_file_path: str) -> float:
-        """Read EOT value from an existing simulation summary file
-
-        Args:
-            summary_file_path: Path to the simulation summary ROOT file
-
-        Returns:
-            float: Total number of events (EOT)
-        """
+        """Read a usable EOT from a previously saved summary."""
         try:
             with ROOT.TFile(summary_file_path, "READ") as summary_file:
                 if not summary_file or summary_file.IsZombie():
@@ -29,129 +32,58 @@ class SimulationSummary:
                 tree = summary_file.Get("SimSummary")
                 if not tree:
                     raise ValueError(f"SimSummary tree not found in {summary_file_path}")
+                if tree.GetEntry(0) <= 0:
+                    raise ValueError("SimSummary has no readable EOT entry")
+                eot = _validate_eot(tree.EOT)
+        except Exception as exc:
+            raise RuntimeError(f"Error reading EOT from summary file {summary_file_path}: {exc}") from exc
 
-                # Read the EOT value from the tree
-                tree.GetEntry(0)  # Get first (and only) entry
-                eot_value = tree.EOT
-
-            info(f"Read EOT from existing summary file: {eot_value}")
-            return eot_value
-
-        except Exception as e:
-            raise RuntimeError(f"Error reading EOT from summary file {summary_file_path}: {e}")
+        info(f"Read EOT from existing summary file: {eot}")
+        return eot
 
     def process_summary(self, output_file: ROOT.TFile) -> float:
-        """Process and save summary information
+        """Write one SimSummary entry and return the EOT for histogram normalization."""
+        total_events = self.RSummary.Sum("TotEvents")
+        mean_time = self.RSummary.Mean("AvgTime")
+        # Trigger all three actions together. Separate multithreaded event loops
+        # can return different row orders and pair a job with another's duration.
+        timing = self.RSummary.AsNumpy(["StartTime", "TotTime"])
+        eot = _validate_eot(total_events.GetValue())
+        mean_avg_time = mean_time.GetValue()
 
-        Args:
-            output_file: ROOT file to save summary data to
-
-        Returns:
-            float: Total number of events (EOT)
-        """
-        TotEvents = self.RSummary.Sum("TotEvents")
-        AvgTime = self.RSummary.Mean("AvgTime")
-
-        MeanAvgTime = AvgTime.GetValue()
-        EOT = TotEvents.GetValue()
+        starts = np.asarray(timing["StartTime"], dtype=float)
+        runtimes = np.asarray(timing["TotTime"], dtype=float)
+        if not np.isfinite(starts).all() or not np.isfinite(runtimes).all() or (runtimes < 0).any():
+            raise ValueError("StartTime and TotTime must be finite, and TotTime must be nonnegative")
+        min_start = starts.min()
+        max_end = (starts + runtimes).max()
+        elapsed = max_end - min_start
+        # The time integral of the active job count equals the sum of all runtimes.
+        parallel_jobs = runtimes.sum() / elapsed if elapsed > 0 else 0.
 
         metric_box(
             "Run Summary",
             [
-                ("Total primaries", f"{TotEvents.GetValue():.0f}"),
-                ("Mean AvgTime/primary", f"{MeanAvgTime:.3e} s"),
+                ("Total primaries", f"{eot:.0f}"),
+                ("Mean AvgTime/primary", f"{mean_avg_time:.3e} s"),
             ],
             color_code="94",
         )
 
-        # Create and fill summary tree
+        values = {
+            "MeanAvgTime": mean_avg_time,
+            "EOT": eot,
+            "MinStart": min_start,
+            "MaxEnd": max_end,
+            "TotalDuration": elapsed,
+            "AverageParallelJobs": parallel_jobs,
+        }
+        output_file.cd()
         tree = ROOT.TTree("SimSummary", "Summary of simulation")
-
-        from array import array
-        bMeanAvgTime = array('d', [0])
-        bEOT = array('d', [0])
-        bMinStart = array('d', [0])
-        bMaxEnd = array('d', [0])
-        bTotalDuration = array('d', [0])
-        bAverageParallelJobs = array('d', [0])
-
-        tree.Branch("MeanAvgTime", bMeanAvgTime, "MeanAvgTime/D")
-        tree.Branch("EOT", bEOT, "EOT/D")
-        tree.Branch("MinStart", bMinStart, "MinStart/D")
-        tree.Branch("MaxEnd", bMaxEnd, "MaxEnd/D")
-        tree.Branch("TotalDuration", bTotalDuration, "TotalDuration/D")
-        tree.Branch("AverageParallelJobs", bAverageParallelJobs, "AverageParallelJobs/D")
-
-        # Process timing information
-        start_times = self.RSummary.AsNumpy(["StartTime"])["StartTime"]
-        runtimes = self.RSummary.AsNumpy(["TotTime"])["TotTime"]
-        end_times = start_times + runtimes
-
-        # Convert to datetime
-        start_times = [datetime.datetime.fromtimestamp(t) for t in start_times]
-        end_times = [datetime.datetime.fromtimestamp(t) for t in end_times]
-
-        min_start = min(start_times)
-        max_end = max(end_times)
-        total_duration = (max_end - min_start).total_seconds()
-
-        # Calculate average parallel jobs
-        average_parallel_jobs, std_error = self._calculate_parallel_jobs(start_times, end_times, total_duration)
-
-        # Fill tree values
-        bMeanAvgTime[0] = MeanAvgTime
-        bEOT[0] = EOT
-        bMinStart[0] = min_start.timestamp()
-        bMaxEnd[0] = max_end.timestamp()
-        bTotalDuration[0] = total_duration
-        bAverageParallelJobs[0] = average_parallel_jobs
-
-        tree.Fill()
-        tree.Write()
-
-        return EOT
-
-    def _calculate_parallel_jobs(self, start_times: List[datetime.datetime],
-                               end_times: List[datetime.datetime],
-                               total_duration: float) -> Tuple[float, float]:
-        """Calculate average number of parallel jobs running
-
-        Args:
-            start_times: List of job start times
-            end_times: List of job end times
-            total_duration: Total duration of all jobs in seconds
-
-        Returns:
-            Tuple containing:
-            - float: Average number of parallel jobs
-            - float: Standard error of the average
-        """
-        if total_duration <= 0:
-            return 0.0, 0.0
-
-        time_events = []
-        for start, end in zip(start_times, end_times):
-            time_events.append((start, 1))
-            time_events.append((end, -1))
-
-        time_events.sort()
-
-        active_jobs = 0
-        time_intervals = []
-        prev_time = min(start_times)
-
-        for event_time, delta in time_events:
-            delta_time = (event_time - prev_time).total_seconds()
-            if delta_time > 0:
-                time_intervals.append((delta_time, active_jobs))
-            active_jobs += delta
-            prev_time = event_time
-
-        weighted_sum = sum(dt * jobs for dt, jobs in time_intervals)
-        average_parallel_jobs = weighted_sum / total_duration
-
-        variance = sum(dt * (jobs - average_parallel_jobs)**2 for dt, jobs in time_intervals) / total_duration
-        std_dev = math.sqrt(variance)
-        std_error = std_dev / math.sqrt(len(time_intervals))
-
-        return average_parallel_jobs, std_error
+        # ROOT stores pointers to these buffers until Fill.
+        buffers = {name: array("d", [value]) for name, value in values.items()}
+        for name, buffer in buffers.items():
+            tree.Branch(name, buffer, f"{name}/D")
+        if tree.Fill() < 0 or tree.Write() <= 0:
+            raise OSError("Could not write SimSummary")
+        return eot

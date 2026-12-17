@@ -1,13 +1,16 @@
 # Comparison plotting utilities for overlaying histograms from multiple files
 from contextlib import ExitStack
 from copy import copy
+from math import isfinite
 from pathlib import Path
-from ROOT import TFile, TCanvas, TLegend, SetOwnership
-from .term_logging import info, warn, success
+
+from ROOT import SetOwnership, TCanvas, TFile, TLegend
+
+from .term_logging import info, success, warn
 
 try:
-    from tabulate import tabulate
     import pandas as pd
+    from tabulate import tabulate
     HAS_TABULATE_PANDAS = True
 except ImportError:
     HAS_TABULATE_PANDAS = False
@@ -41,21 +44,25 @@ def _smooth_hist_logspace(h, sigma, x_max=None):
     Ports check.ipynb cell 7b41bccb.
     """
     import numpy as np
-    from scipy.ndimage import gaussian_filter1d
 
     nb = h.GetNbinsX()
     y = np.array([h.GetBinContent(b + 1) for b in range(nb)])
     pos = y > 0
-    with np.errstate(divide="ignore", invalid="ignore"):
-        logy = np.where(pos, np.log(y), 0.0)
-        m = pos.astype(float)
-        num = gaussian_filter1d(logy * m, sigma=sigma)
-        den = gaussian_filter1d(m, sigma=sigma)
-        ysm = np.where(den > 0, np.exp(num / den), 0.0)
+    idx = np.flatnonzero(pos)
+    if not len(idx):
+        return np.zeros_like(y)
+    if sigma == 0:
+        ysm = np.where(pos, y, 0.0)
+    else:
+        from scipy.ndimage import gaussian_filter1d
 
-    idx = np.where(pos)[0]
-    if len(idx) == 0:
-        return ysm
+        with np.errstate(divide="ignore", invalid="ignore"):
+            logy = np.where(pos, np.log(y), 0.0)
+            m = pos.astype(float)
+            num = gaussian_filter1d(logy, sigma=sigma)
+            den = gaussian_filter1d(m, sigma=sigma)
+            ysm = np.where(den > 0, np.exp(num / den), 0.0)
+
     lo, hi = idx[0], idx[-1]
     if x_max is not None:
         hi = min(hi, h.GetXaxis().FindBin(x_max) - 1)
@@ -67,8 +74,14 @@ def _smooth_hist_logspace(h, sigma, x_max=None):
 def _build_smoothed_clone(h, ysm, suffix="_smooth"):
     """Clone h and overwrite its bin contents with the smoothed array ysm."""
     hs = h.Clone(f"{h.GetName()}{suffix}")
+    hs.SetDirectory(0)
+    SetOwnership(hs, True)
+    # Freeze implicit Poisson errors before replacing the bin contents.
+    if not hs.GetSumw2N():
+        hs.Sumw2()
     for b in range(h.GetNbinsX()):
         hs.SetBinContent(b + 1, float(ysm[b]))
+    hs.SetEntries(h.GetEntries())
     return hs
 
 
@@ -179,11 +192,20 @@ def _write_comparison_table_to_excel_and_print(cmp, integrals, errors, error_per
 
 def compare_histograms_overlay(cmp, output_dir=None):
     """Render independent rebin variants, retaining scalar configuration filenames."""
+    sigma = cmp.smoothing_sigma
+    if cmp.smoothing in ("overlay", "replace"):
+        try:
+            sigma = float(sigma) if sigma is not None else 10.
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("smoothing_sigma must be a finite nonnegative number.") from exc
+        if not isfinite(sigma) or sigma < 0:
+            raise ValueError("smoothing_sigma must be a finite nonnegative number.")
     multiple = isinstance(cmp.rebin, list)
     factors = cmp.rebin if multiple else [cmp.rebin]
     for factor in factors:
         variant = copy(cmp)  # Preserve runtime options such as save_macro.
         variant.rebin = factor
+        variant.smoothing_sigma = sigma
         if multiple:
             variant.output = f"{cmp.output}_rebin{factor}"
         _compare_histograms_overlay(variant, output_dir)
@@ -231,6 +253,45 @@ def _compare_histograms_overlay(cmp, output_dir=None):
             error_percents.append(100.0 * error.value / abs(integral) if integral else 'N/A')
         _write_comparison_table_to_excel_and_print(cmp, integrals, errors, error_percents, output_dir)
         _draw_comparison(cmp, plot_hists, output_dir)
+
+
+def _smoothed_curves(cmp, indexed_hists):
+    """Prepare selected curves once so axis limits and legend reflect the drawing."""
+    if cmp.smoothing == 'off':
+        return {}
+    if cmp.smoothing not in ('overlay', 'replace'):
+        warn(f"Unknown smoothing mode '{cmp.smoothing}', using 'off'")
+        return {}
+    smooth_x_max = float(cmp.smooth_x_max) if cmp.smooth_x_max is not None else None
+    # Resolve which histograms to smooth (indices or labels); None = smooth all
+    smooth_hists_raw = getattr(cmp, 'smooth_hists', None)
+    if smooth_hists_raw is None:
+        smooth_set = None
+    else:
+        smooth_set = set()
+        for entry in smooth_hists_raw:
+            if isinstance(entry, int) and not isinstance(entry, bool):
+                if 0 <= entry < len(cmp.hists):
+                    smooth_set.add(entry)
+                else:
+                    warn(f"smooth_hists index {entry} out of range [0, {len(cmp.hists)-1}], skipping")
+            elif isinstance(entry, str):
+                try:
+                    smooth_set.add(cmp.labels.index(entry))
+                except (ValueError, AttributeError):
+                    warn(f"smooth_hists label '{entry}' not found in labels, skipping")
+            else:
+                warn(f"smooth_hists entry '{entry}' has unsupported type {type(entry)}, skipping")
+    curves = {}
+    for i, h in indexed_hists:
+        if smooth_set is not None and i not in smooth_set:
+            continue
+        ysm = _smooth_hist_logspace(h, cmp.smoothing_sigma, smooth_x_max)
+        if not ysm.any():
+            warn(f"Smoothing produced an empty curve for '{h.GetName()}' (no filled bins in range); drawing raw histogram instead")
+            continue
+        curves[i] = _build_smoothed_clone(h, ysm)
+    return curves
 
 
 def _draw_comparison(cmp, indexed_hists, output_dir):
@@ -329,7 +390,7 @@ def _draw_comparison(cmp, indexed_hists, output_dir):
             y_axis_max = to_float(getattr(cmp, 'y_max', None))
 
         # If not set, use automatic logic
-        if x_axis_min is None or x_axis_max is None or y_axis_min is None or y_axis_max is None:
+        if x_axis_min is None or x_axis_max is None or y_axis_min is None:
             # Find the minimum nonzero bin content and corresponding x value among all histograms
             min_y = None
             min_x = None
@@ -359,7 +420,12 @@ def _draw_comparison(cmp, indexed_hists, output_dir):
                 x_axis_max = x_max_global
             if y_axis_min is None:
                 y_axis_min = min_y
-        # Set axis ranges on all histograms before drawing
+        # A peak outside the visible range can lift smoothed bins inside it.
+        smoothed = _smoothed_curves(cmp, indexed_hists)
+        if cmp.smoothing == 'replace':
+            hists = [smoothed.get(i, h) for i, h in indexed_hists]
+        else:
+            hists.extend(smoothed.values())
         for h in hists:
             if x_axis_min is not None and x_axis_max is not None:
                 h.GetXaxis().SetRangeUser(x_axis_min, x_axis_max)
@@ -394,40 +460,6 @@ def _draw_comparison(cmp, indexed_hists, output_dir):
             first_draw_str = draw_option
             other_draw_str = f"{draw_option} same"
 
-        # --- smoothing configuration ---
-        smoothing_mode = getattr(cmp, 'smoothing', 'off')
-        if smoothing_mode not in ('off', 'overlay', 'replace'):
-            warn(f"Unknown smoothing mode '{smoothing_mode}', using 'off'")
-            smoothing_mode = 'off'
-        smoothing_sigma_raw = getattr(cmp, 'smoothing_sigma', 10)
-        smoothing_sigma = float(smoothing_sigma_raw) if smoothing_sigma_raw is not None else 10.0
-        smooth_x_max_raw = getattr(cmp, 'smooth_x_max', None)
-        smooth_x_max = float(smooth_x_max_raw) if smooth_x_max_raw is not None else None
-        raw_alpha_raw = getattr(cmp, 'raw_alpha', 0.25)
-        raw_alpha = float(raw_alpha_raw) if raw_alpha_raw is not None else 0.25
-        smooth_lw_raw = getattr(cmp, 'smooth_line_width', None)
-        smooth_lw = int(smooth_lw_raw) if smooth_lw_raw is not None else line_width
-        # Resolve which histograms to smooth (indices or labels); None = smooth all
-        smooth_hists_raw = getattr(cmp, 'smooth_hists', None)
-        if smooth_hists_raw is None:
-            smooth_set = None
-        else:
-            smooth_set = set()
-            for entry in smooth_hists_raw:
-                if isinstance(entry, int) and not isinstance(entry, bool):
-                    if 0 <= entry < len(cmp.hists):
-                        smooth_set.add(entry)
-                    else:
-                        warn(f"smooth_hists index {entry} out of range [0, {len(cmp.hists)-1}], skipping")
-                elif isinstance(entry, str):
-                    try:
-                        smooth_set.add(cmp.labels.index(entry))
-                    except (ValueError, AttributeError):
-                        warn(f"smooth_hists label '{entry}' not found in labels, skipping")
-                else:
-                    warn(f"smooth_hists entry '{entry}' has unsupported type {type(entry)}, skipping")
-        smoothed_keep = []  # prevent Python GC of smoothed clones until SaveAs
-
         # Draw all histograms (order drives the canvas setup, but legend order is independent)
         first = True
         for i, h in indexed_hists:
@@ -436,34 +468,23 @@ def _draw_comparison(cmp, indexed_hists, output_dir):
             h.SetMarkerColor(color)
             color_int = h.GetLineColor()  # resolve name->int (SetLineColorAlpha needs an int)
 
-            apply_smooth = smoothing_mode != 'off' and (smooth_set is None or i in smooth_set)
-            if not apply_smooth:
+            hs = smoothed.get(i)
+            primary = h
+            if hs is None:
                 h.SetLineWidth(line_width)
-                h.Draw(first_draw_str if first else other_draw_str)
-                primary = h
             else:
-                ysm = _smooth_hist_logspace(h, smoothing_sigma, smooth_x_max)
-                if not ysm.any():
-                    warn(f"Smoothing produced an empty curve for '{h.GetName()}' (no filled bins in range); drawing raw histogram instead")
-                    h.SetLineWidth(line_width)
-                    h.Draw(first_draw_str if first else other_draw_str)
-                    primary = h
+                hs.SetLineColor(color_int)
+                hs.SetMarkerColor(color_int)
+                hs.SetLineWidth(int(cmp.smooth_line_width) if cmp.smooth_line_width is not None else line_width)
+                hs.SetStats(0)
+                if cmp.smoothing == 'overlay':
+                    h.SetLineColorAlpha(color_int, float(cmp.raw_alpha) if cmp.raw_alpha is not None else 0.25)
+                    h.SetLineWidth(1)
                 else:
-                    hs = _build_smoothed_clone(h, ysm)
-                    hs.SetLineColor(color_int)
-                    hs.SetMarkerColor(color_int)
-                    hs.SetLineWidth(smooth_lw)
-                    hs.SetStats(0)
-                    smoothed_keep.append(hs)
-                    if smoothing_mode == 'overlay':
-                        h.SetLineColorAlpha(color_int, raw_alpha)
-                        h.SetLineWidth(1)
-                        h.Draw(first_draw_str if first else other_draw_str)
-                        hs.Draw(other_draw_str)
-                        primary = h
-                    else:  # replace
-                        hs.Draw(first_draw_str if first else other_draw_str)
-                        primary = hs
+                    primary = hs
+            primary.Draw(first_draw_str if first else other_draw_str)
+            if hs is not None and cmp.smoothing == 'overlay':
+                hs.Draw(other_draw_str)
 
             # Set axis labels and title on the primary (first-drawn) object
             if getattr(cmp, 'x_label', None):
@@ -486,7 +507,7 @@ def _draw_comparison(cmp, indexed_hists, output_dir):
         # Create cloned histograms for legend with thick lines (using resolved colors)
         legend_hists = {}
         for i, h in indexed_hists:
-            legend_hist = h.Clone(f"{h.GetName()}_legend")
+            legend_hist = smoothed.get(i, h).Clone(f"{h.GetName()}_legend")
             color = colors[i % len(colors)]
             legend_hist.SetLineColor(color)
             legend_hist.SetMarkerColor(color)  # Set marker color to match line color

@@ -5,16 +5,30 @@ This module provides classes and functions for exporting ROOT histograms to PDF 
 with organized naming schemes and directory structures.
 """
 
+import csv
 import ctypes
 import re
 from pathlib import Path
-from typing import Optional, Tuple, List
-import csv
+from typing import List, Mapping, Optional, Tuple
+
 import ROOT
-from .config import OutputConfig
-from .utils import setup_root
+
+from .config import HistogramConfig, OutputConfig
 from .simulation_summary import SimulationSummary
-from .term_logging import info, warn, success, step, table_box
+from .term_logging import info, step, success, table_box, warn
+from .utils import format_energy, setup_root
+
+
+def _histogram_yield(histogram) -> Tuple[float, float, float]:
+    """Integrate regular bins using the normalization applied by Analysis."""
+    error = ctypes.c_double(0)
+    if histogram.InheritsFrom("TH2"):
+        integral = histogram.IntegralAndError(
+            1, histogram.GetNbinsX(), 1, histogram.GetNbinsY(), error, ""
+        )
+    else:
+        integral = histogram.IntegralAndError(1, histogram.GetNbinsX(), error, "width")
+    return integral, error.value, error.value / abs(integral) * 100 if integral else 0.0
 
 
 class Exporter:
@@ -23,7 +37,8 @@ class Exporter:
     """
 
     def __init__(self, style_env: Optional[Tuple] = None, verbose: bool = True, save_macro: bool = False,
-                 output_config: Optional[OutputConfig] = None):
+                 output_config: Optional[OutputConfig] = None, *,
+                 analysis_files: Optional[Mapping[Path, HistogramConfig]] = None):
         """
         Initialize the exporter.
 
@@ -31,11 +46,13 @@ class Exporter:
             style_env: Style environment tuple (set_style, style_h1, style_h2, quiet) or None
             verbose: Print integral information for 1D 'lin' histograms
             save_macro: Also save each canvas as a ROOT macro (.C)
+            analysis_files: Exact files and binning from one analysis run. Omit for directory discovery.
         """
         self.verbose = verbose
         self.style_env = style_env
         self.save_macro = save_macro
         self.output_config = output_config or OutputConfig()
+        self.analysis_files = analysis_files
 
         # Setup style environment if not provided
         if self.style_env is None:
@@ -85,8 +102,15 @@ class Exporter:
         for i, root_file_path in enumerate(root_files):
             step(f"Processing file {i+1}/{len(root_files)}: {root_file_path.name}")
 
-            # Extract binning and energy range from filename
-            binning_energy_info = self._extract_binning_energy_from_filename(root_file_path.stem)
+            if self.analysis_files is not None:
+                hist = self.analysis_files[root_file_path]
+                binning_energy_info = (
+                    f"{hist.n_bins}bins_{format_energy(hist.min_energy)}_{format_energy(hist.max_energy)}"
+                )
+            else:
+                binning_energy_info = self._extract_binning_energy_from_filename(root_file_path.stem)
+                if binning_energy_info == "unknown":
+                    binning_energy_info = root_file_path.stem
 
             # Create prefix for ordering (00, 01, 02, etc.) + binning/energy info
             prefix = f"{i:02d}_{binning_energy_info}_"
@@ -105,7 +129,7 @@ class Exporter:
         Export histogram statistics to an Excel file (CSV fallback if Excel engine not available).
 
         Spatial TH2 maps produced by Analysis contain counts/EOT per pixel and
-        take precedence over differential TH1 spectra whose name contains 'lin'.
+        take precedence over differential TH1 spectra whose name ends in '_lin'.
         Sum TH2 contents without area weighting; integrate TH1 with energy-bin
         widths. Only internal bins contribute to yields and their errors.
 
@@ -128,35 +152,7 @@ class Exporter:
             warn(f"No analysis ROOT files found in {base_dir}")
             return
 
-        rows = []
         energy_rows = {}
-        energy_order = []
-
-        def extract_detector_from_histogram_name(name: str) -> str:
-            """
-            Extract detector identifier from histogram names such as:
-            - neutrons_h1_fl_1000_enclose_lin
-            - neutrons_h2_fl_1000_enclose
-            """
-            try:
-                after = name
-                for marker in ("h1_", "h2_"):
-                    if marker in after:
-                        after = after.split(marker, 1)[1]
-                        break
-
-                for suffix in ("_lin", "_log"):
-                    if after.endswith(suffix):
-                        after = after[: -len(suffix)]
-                        break
-                return after
-            except Exception:
-                return "unknown"
-
-        # Define integration parameters used below so we can report them in the Notes sheet
-        integration_first_bin = 1
-        integration_option_1d = "width"  # TH1 stores differential counts/(GeV * EOT).
-        integration_option_2d = ""  # TH2 stores counts/EOT per pixel, not per area.
         # Try to read EOT from simulation summary file in the output directory
         eot_value = None
         try:
@@ -183,38 +179,29 @@ class Exporter:
                         continue
 
                     hist_name = obj.GetName()
-                    detector_name = extract_detector_from_histogram_name(hist_name)
                     is_2d = obj.InheritsFrom("TH2")
-
-                    if not is_2d and "lin" not in hist_name:
+                    if not is_2d and not hist_name.endswith("_lin"):
                         continue
 
-                    error = ctypes.c_double(0)
+                    marker = "h2_" if is_2d else "h1_"
+                    detector_name = hist_name.split(marker, 1)[-1]
+                    integral, error, percent_error = _histogram_yield(obj)
                     if is_2d:
-                        integral = obj.IntegralAndError(
-                            integration_first_bin, obj.GetNbinsX(),
-                            integration_first_bin, obj.GetNbinsY(),
-                            error, integration_option_2d,
-                        )
                         y_axis = obj.GetYaxis()
                         yl, yh = y_axis.GetXmin(), y_axis.GetXmax()
                     else:
-                        integral = obj.IntegralAndError(
-                            integration_first_bin, obj.GetNbinsX(),
-                            error, integration_option_1d,
-                        )
+                        detector_name = detector_name[:-len("_lin")]
                         yl = yh = None
 
                     x_axis = obj.GetXaxis()
                     xl, xh = x_axis.GetXmin(), x_axis.GetXmax()
-                    percent_error = (error.value / integral) * 100 if integral != 0 else 0.0
                     row = {
                         "analyzed_file": file_path.name,
                         "detector": detector_name,
                         "histogram_name": hist_name,
                         "energy_range": energy_label,
                         "integral": float(integral),
-                        "error": float(error.value),
+                        "error": float(error),
                         "error_percent": float(percent_error),
                         "xl": float(xl),
                         "xh": float(xh),
@@ -227,96 +214,68 @@ class Exporter:
                     if is_2d or detector_name not in detector_rows:
                         detector_rows[detector_name] = row
 
-                for row in detector_rows.values():
-                    rows.append(row)
-                    energy_label_key = row["energy_range"]
-                    if energy_label_key not in energy_rows:
-                        energy_rows[energy_label_key] = []
-                        energy_order.append(energy_label_key)
-                    energy_rows[energy_label_key].append(row)
+                if detector_rows:
+                    energy_rows.setdefault(energy_label, []).extend(detector_rows.values())
 
-
-
-        if not rows:
+        if not energy_rows:
             print("No matching histograms found for statistics export.")
             return
 
         # Try Excel via pandas/openpyxl; otherwise fallback to CSV
         excel_path = base_dir / excel_filename
+        columns = [
+            "analyzed_file", "detector", "histogram_name", "energy_range",
+            "integral", "error", "error_percent",
+            "xl", "xh", "yl", "yh", "delta_x", "delta_y"
+        ]
         try:
             import pandas as pd  # type: ignore
-            columns = [
-                "analyzed_file", "detector", "histogram_name", "energy_range",
-                "integral", "error", "error_percent",
-                "xl", "xh", "yl", "yh", "delta_x", "delta_y"
-            ]
-            with pd.ExcelWriter(excel_path) as writer:
-                for idx, label in enumerate(energy_order):
-                    df = pd.DataFrame(energy_rows[label], columns=columns)
-                    sheet_name = f"{idx:02d}"
-                    df.to_excel(writer, sheet_name=sheet_name, index=False)
-                # Add Notes sheet with integral description (dynamic by integration params)
+            # Format in memory before the writer closes, avoiding a second read/write.
+            try:
+                import openpyxl
+            except ImportError:
+                openpyxl = None
+            engine = "openpyxl" if openpyxl else None
+            with pd.ExcelWriter(excel_path, engine=engine) as writer:
                 if eot_value is not None:
                     eot_note = f"scaled by 1/EOT where EOT={eot_value}"
                 else:
                     eot_note = "scaled by 1/EOT"
                 notes_text = (
                     "Integrals and absolute errors computed with IntegralAndError: "
-                    f"TH1 differential spectra use option=\"{integration_option_1d}\" "
+                    'TH1 differential spectra use option="width" '
                     "(energy-bin widths); TH2 counts/EOT maps use "
-                    f"option=\"{integration_option_2d}\" (sum of pixel contents, no area weighting). "
-                    f"Internal bins {integration_first_bin}..N_bins on each axis only; "
+                    'option="" (sum of pixel contents, no area weighting). '
+                    "Internal bins 1..N_bins on each axis only; "
                     "underflow and overflow excluded. TH2 takes precedence over TH1 lin. "
                     f"Input histograms already {eot_note}; no additional EOT scaling is applied."
                 )
                 pd.DataFrame({"Notes": [notes_text]}).to_excel(writer, sheet_name="Notes", index=False, header=False)
 
-            # Apply number formats using openpyxl if available, to each sheet
-            try:
-                import openpyxl  # type: ignore
-                wb = openpyxl.load_workbook(excel_path)
-                sci_format = '0.00E+00'
-                percent_literal_format = '0.00"%"'  # Do not scale values, only show % sign
-                for ws in wb.worksheets:
-                    if ws.title == "Notes":
-                        continue
-                    header_to_col = {}
-                    for col in range(1, ws.max_column + 1):
-                        header = ws.cell(row=1, column=col).value
-                        if isinstance(header, str):
-                            header_to_col[header] = col
-                    for row_idx in range(2, ws.max_row + 1):
-                        if "integral" in header_to_col:
-                            ws.cell(row=row_idx, column=header_to_col["integral"]).number_format = sci_format
-                        if "error" in header_to_col:
-                            ws.cell(row=row_idx, column=header_to_col["error"]).number_format = sci_format
-                        if "error_percent" in header_to_col:
-                            ws.cell(row=row_idx, column=header_to_col["error_percent"]).number_format = percent_literal_format
-                        for dim_col in ["xl", "xh", "yl", "yh", "delta_x", "delta_y"]:
-                            if dim_col in header_to_col:
-                                ws.cell(row=row_idx, column=header_to_col[dim_col]).number_format = '0.00'
-                # Move Notes sheet to the first position
-                if "Notes" in wb.sheetnames:
-                    notes_ws = wb["Notes"]
-                    wb._sheets.remove(notes_ws)
-                    wb._sheets.insert(0, notes_ws)
-                wb.save(excel_path)
-            except Exception:
-                # If formatting fails, leave the file as written
-                pass
+                formats = {
+                    "integral": "0.00E+00", "error": "0.00E+00", "error_percent": '0.00"%"',
+                    **dict.fromkeys(("xl", "xh", "yl", "yh", "delta_x", "delta_y"), "0.00"),
+                }
+                for idx, group in enumerate(energy_rows.values()):
+                    sheet_name = f"{idx:02d}"
+                    df = pd.DataFrame(group, columns=columns)
+                    df.to_excel(writer, sheet_name=sheet_name, index=False)
+                    if engine == "openpyxl":
+                        sheet = writer.sheets[sheet_name]
+                        for index, name in enumerate(columns, 1):
+                            if name in formats:
+                                for row in range(2, len(group) + 2):
+                                    sheet.cell(row, index).number_format = formats[name]
 
             success(f"Histogram statistics saved to: {excel_path}")
         except Exception as exc:
             # Fallback to CSV
             csv_path = excel_path.with_suffix('.csv')
             with open(csv_path, mode='w', newline='') as csvfile:
-                writer = csv.DictWriter(csvfile, fieldnames=[
-                    "analyzed_file", "detector", "histogram_name", "energy_range",
-                    "integral", "error", "error_percent",
-                    "xl", "xh", "yl", "yh", "delta_x", "delta_y"
-                ])
+                writer = csv.DictWriter(csvfile, fieldnames=columns)
                 writer.writeheader()
-                writer.writerows(rows)
+                for group in energy_rows.values():
+                    writer.writerows(group)
             warn(f"Excel export unavailable ({exc}). CSV written to: {csv_path}")
 
     def _sort_files_by_energy_ranges(self, root_files: List[Path], energy_ranges: List[Tuple[float, float]]) -> List[Path]:
@@ -333,39 +292,24 @@ class Exporter:
         Returns:
             Sorted list of ROOT file paths
         """
-        # Calculate energy spans for ordering
-        energy_spans = [(max_e - min_e, min_e, max_e) for min_e, max_e in energy_ranges]
+        max_span = max(high - low for low, high in energy_ranges)
+        def sort_key(path):
+            bounds = self._energy_range(path, energy_ranges)
+            if bounds is None:
+                return (2, path)
+            low, high = bounds
+            return (0 if high - low == max_span else 1, low, high, path)
 
-        # Find the largest span (full range)
-        max_span = max(energy_spans, key=lambda x: x[0])[0]
+        return sorted(root_files, key=sort_key)
 
-        # Sort energy ranges: full range first (largest span), then sub-ranges by min energy (ascending)
-        def sort_key(x):
-            span, min_e, max_e = x
-            if span == max_span:
-                return (0, 0)  # Full range goes first
-            else:
-                return (1, min_e)  # Sub-ranges sorted by minimum energy (ascending)
-
-        sorted_ranges = sorted(energy_spans, key=sort_key)
-
-        # For each sorted energy range, find the corresponding file
-        sorted_files = []
-        for span, min_e, max_e in sorted_ranges:
-            # Find the file that matches this energy range
-            for file_path in root_files:
-                # Extract energy info from filename to match with config
-                if self._file_matches_energy_range(file_path, min_e, max_e):
-                    if file_path not in sorted_files:  # Avoid duplicates
-                        sorted_files.append(file_path)
-                    break
-
-        # Add any remaining files that weren't matched
-        for file_path in root_files:
-            if file_path not in sorted_files:
-                sorted_files.append(file_path)
-
-        return sorted_files
+    def _energy_range(self, path, energy_ranges):
+        if self.analysis_files is not None:
+            hist = self.analysis_files[path]
+            return hist.min_energy, hist.max_energy
+        for bounds in energy_ranges or ():
+            if self._file_matches_energy_range(path, *bounds):
+                return bounds
+        return None
 
     def _file_matches_energy_range(self, file_path: Path, min_energy: float, max_energy: float) -> bool:
         return self.output_config.matches_energy_range(file_path, min_energy, max_energy)
@@ -394,24 +338,7 @@ class Exporter:
 
     def _get_histogram_statistics_row(self, histogram, hist_name: str) -> List[str]:
         """Compute and format one histogram statistics row."""
-        error = ctypes.c_double(0)
-        if histogram.InheritsFrom("TH2"):
-            integral = histogram.IntegralAndError(
-                1,
-                histogram.GetNbinsX(),
-                1,
-                histogram.GetNbinsY(),
-                error,
-                "width",
-            )
-        else:
-            integral = histogram.IntegralAndError(
-                1,
-                histogram.GetNbinsX(),
-                error,
-                "width",
-            )
-        percent_error = (error.value / integral) * 100 if integral != 0 else 0
+        integral, error, percent_error = _histogram_yield(histogram)
         entries = histogram.GetEntries()
 
         hist_label_width = 42
@@ -423,7 +350,7 @@ class Exporter:
         return [
             hist_label,
             f"{integral:.2E}",
-            f"{error.value:.2E}",
+            f"{error:.2E}",
             f"{percent_error:.2f}",
             f"{entries:.2f}",
         ]
@@ -438,9 +365,12 @@ class Exporter:
         Excludes the cached simulation_summary.root file.
         Sorts by provided energy ranges if available, otherwise by filename.
         """
-        pattern = self.output_config.get_file_pattern(particle_name)
-        root_files = list(Path(base_dir).glob(pattern))
-        root_files = [f for f in root_files if f.is_file() and f.name != "simulation_summary.root"]
+        if self.analysis_files is not None:
+            root_files = list(self.analysis_files)
+            energy_ranges = [(h.min_energy, h.max_energy) for h in self.analysis_files.values()]
+        else:
+            pattern = self.output_config.get_file_pattern(particle_name)
+            root_files = [f for f in base_dir.glob(pattern) if f.is_file() and f.name != "simulation_summary.root"]
 
         if not root_files:
             return []
@@ -454,12 +384,10 @@ class Exporter:
         Derive a human-readable energy range label for a given analysis file using
         configured ranges when available, otherwise fall back to parsing the filename.
         """
-        from .utils import format_energy
-
+        bounds = self._energy_range(file_path, energy_ranges)
+        if bounds is not None:
+            return f"{format_energy(bounds[0])} - {format_energy(bounds[1])}"
         if energy_ranges:
-            for min_e, max_e in energy_ranges:
-                if self._file_matches_energy_range(file_path, min_e, max_e):
-                    return f"{format_energy(min_e)} - {format_energy(max_e)}"
             return "unknown"
 
         info = self._extract_binning_energy_from_filename(file_path.stem)
@@ -506,12 +434,8 @@ class Exporter:
                             obj.Draw("colz")
                         else:
                             canvas.SetLogy()
-                            # If this histogram corresponds to the "log" variant from config, set X axis to log scale
-                            try:
-                                if ("_log" in hist_name) and ("_lin" not in hist_name):
-                                    canvas.SetLogx()
-                            except Exception:
-                                pass
+                            if hist_name.endswith("_log"):
+                                canvas.SetLogx()
                             obj.Draw("hist")
                         with quiet:
                             canvas.SaveAs(str(pdf_path))
@@ -524,7 +448,7 @@ class Exporter:
                 histogram_count += 1
 
                 # Print integral for 1D 'lin' histograms
-                if (not is_2d) and ("lin" in hist_name) and self.verbose:
+                if not is_2d and hist_name.endswith("_lin") and self.verbose:
                     stats_rows.append(self._get_histogram_statistics_row(obj, hist_name))
 
             if self.verbose and stats_rows:
@@ -591,7 +515,7 @@ def export_histogram_statistics_to_excel(output_dir: str,
     Export histogram statistics to an Excel file (CSV fallback if Excel engine not available).
 
     Columns include analyzed_file, detector, histogram_name, energy_range, integral, error, error_percent,
-    and optionally xl, xh, yl, yh, delta_x, delta_y when surface_dims is provided.
+    and axis bounds from the histogram. surface_dims is retained for compatibility.
     """
     exporter = Exporter(style_env=style_env, verbose=verbose, output_config=output_config)
     exporter.export_histogram_statistics(output_dir, particle_name, energy_ranges, excel_filename, surface_dims)

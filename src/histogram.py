@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from typing import Any, Optional
 
+
 @dataclass
 class HistogramSet:
     """Class to store histogram and canvas sets for a surface"""

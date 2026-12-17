@@ -1,51 +1,46 @@
+from contextlib import contextmanager
+from copy import copy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import List
+
 import ROOT
 from ROOT import RDataFrame
-from pathlib import Path
-from .config import AnalysisConfig
-from .simulation_summary import SimulationSummary
-from .utils import setup_root, format_energy
-from .histogram import HistogramSet
+
 from .comparison import compare_histograms_overlay
-from .term_logging import section, info, success, warn, step, table_box
+from .config import AnalysisConfig
+from .histogram import HistogramSet
+from .simulation_summary import SimulationSummary
+from .term_logging import info, section, step, success, table_box, warn
+from .utils import format_energy, setup_root
+
+
+@contextmanager
+def _root_output(path: Path):
+    """Replace the destination only after ROOT closes the completed file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as directory:
+        temporary = Path(directory) / path.name
+        with ROOT.TFile(str(temporary), "RECREATE") as output:
+            yield output
+        if output.TestBit(ROOT.TFile.kWriteError):
+            raise OSError(f"ROOT failed to write {path}")
+        temporary.replace(path)
+
 
 class Analysis:
-    def write_histograms(self, output_file, histograms):
-        """Write histograms to ROOT file"""
-        for hist_set in histograms:
-            # Write log histogram only if it exists
-            if hist_set.h_log is not None:
-                hist_set.h_log.Scale(1/self.EOT, "width")
-                hist_set.h_log.Write()
-            
-            # Always write linear histogram (required)
-            hist_set.h_lin.Scale(1/self.EOT, "width")
-            hist_set.h_lin.Write()
-            
-            # Write spatial histogram only if it exists
-            if hist_set.h_vertex is not None:
-                hist_set.h_vertex.Scale(1/self.EOT)
-                hist_set.h_vertex.Write()
     def __init__(self, config: AnalysisConfig, save_macro: bool = False):
         self.config = config
         self.save_macro = save_macro
-        self.comparison_only = (
-            (not config.histograms)
-            and (not config.surfaces)
-            and (not config.box_surfaces)
-            and (not config.new_variable)
-            and (not config.new_variables)
-            and config.comparisons
-        )
+        self.comparison_only = bool(config.comparisons) and not any((
+            config.histograms, config.surfaces, config.box_surfaces,
+            config.new_variable, config.new_variables,
+        ))
         self.setup_root()
         if not self.comparison_only:
             self.root_dir = str(Path(config.input_directory) / "*.root")
-            output_dir = Path(config.output.directory)
-            output_dir.mkdir(parents=True, exist_ok=True)
-            summary_file_path = output_dir / "simulation_summary.root"
-            if getattr(config, 'remove_runsummary', False) and summary_file_path.exists():
-                warn(f"Removing existing simulation summary file: {summary_file_path}")
-                summary_file_path.unlink()
-            if summary_file_path.exists():
+            summary_file_path = Path(config.output.directory) / "simulation_summary.root"
+            if summary_file_path.exists() and not config.remove_runsummary:
                 warn(
                     f"Reusing cached EOT from {summary_file_path}; input identity is not verified. "
                     "If the input dataset changed, use --remove-runsummary to regenerate it "
@@ -54,7 +49,7 @@ class Analysis:
                 self.EOT = SimulationSummary.read_eot_from_file(str(summary_file_path))
             else:
                 info(f"Creating new simulation summary file: {summary_file_path}")
-                with ROOT.TFile(str(summary_file_path), "RECREATE") as summary_file:
+                with _root_output(summary_file_path) as summary_file:
                     RSummary = RDataFrame("RunSummary", self.root_dir)
                     summary = SimulationSummary(RSummary)
                     self.EOT = summary.process_summary(summary_file)
@@ -66,21 +61,28 @@ class Analysis:
         if not self.config.comparisons:
             return
         info(f"Processing {len(self.config.comparisons)} histogram comparisons...")
-        for cmp in self.config.comparisons:
-            # Propagate save_macro flag from analysis CLI into comparison config dynamically
-            try:
-                setattr(cmp, 'save_macro', bool(self.save_macro))
-            except Exception:
-                pass
-            # Use default output directory only if comparison doesn't specify its own
-            default_output_dir = getattr(self.config, 'output', None)
-            default_output_dir = getattr(default_output_dir, 'directory', None) if default_output_dir else None
-            compare_histograms_overlay(cmp, output_dir=default_output_dir)
+        for comparison in self.config.comparisons:
+            plot = copy(comparison)
+            plot.save_macro = self.save_macro
+            compare_histograms_overlay(plot, output_dir=self.config.output.directory)
 
-    def process_all_configs(self):
+    def write_histograms(self, output_file, histograms):
+        """Scale spectra by bin width and maps by EOT alone."""
+        output_file.cd()
+        normalization = 1 / self.EOT
+        for group in histograms:
+            for histogram, option in ((group.h_log, "width"), (group.h_lin, "width"),
+                                      (group.h_vertex, "")):
+                if histogram is not None:
+                    histogram.Scale(normalization, option)
+                    if histogram.Write() <= 0:
+                        raise OSError(f"Failed to write histogram {histogram.GetName()}")
+
+    def process_all_configs(self) -> List[str]:
+        """Run this configuration and return only its analysis ROOT files."""
         if self.comparison_only:
             self.process_comparisons()
-            return
+            return []
         info(f"Processing {self.config.particle.name} analysis...")
         info(f"Input directory: {self.config.input_directory}")
         info(f"Number of histogram configurations: {len(self.config.histograms)}")
@@ -88,25 +90,36 @@ class Analysis:
             self.config.output.get_filename(self.config.particle, hist_config)
             for hist_config in self.config.histograms
         ]
-        if len(set(output_filenames)) != len(output_filenames):
+        paths = {Path(filename).resolve() for filename in output_filenames}
+        if (Path(self.config.output.directory) / "simulation_summary.root").resolve() in paths:
+            raise ValueError("Histogram output cannot overwrite simulation_summary.root.")
+        if len(paths) != len(output_filenames):
             raise ValueError(
                 "Histogram configurations produce the same output filename; "
                 "adjust the energy ranges, bin counts, or output format_template."
             )
-        for hist_config, output_filename in zip(self.config.histograms, output_filenames):
+        if output_filenames:
+            self._process_ranges(output_filenames)
+        self.process_comparisons()
+        return output_filenames
+
+    def _process_ranges(self, output_filenames):
+        filters = self._create_filters(RDataFrame("Events", self.root_dir))
+        # Book spectra before dereferencing any lazy result so all ranges share
+        # one event loop. Book large per-worker spatial maps one range at a time.
+        groups = (self._create_histograms(filters, config) for config in self.config.histograms)
+        if not any(surface.spatial_analysis for surface in self.config.surfaces + self.config.box_surfaces):
+            groups = list(groups)
+        for hist_config, output_filename, histograms in zip(self.config.histograms, output_filenames, groups):
             section("Processing histogram configuration")
             info(f"Number of bins: {hist_config.n_bins}")
             info(f"Energy range: {format_energy(hist_config.min_energy)} - {format_energy(hist_config.max_energy)}")
             info(f"Log bins: {hist_config.also_log_bins}")
             info(f"Output file: {output_filename}")
-            REvents = RDataFrame("Events", self.root_dir)
-            Path(output_filename).parent.mkdir(parents=True, exist_ok=True)
-            with ROOT.TFile(output_filename, "RECREATE") as output_file:
-                histograms = self.create_histograms(REvents, hist_config)
+            with _root_output(Path(output_filename)) as output_file:
                 step(f"Writing histograms to {output_filename}...")
                 self.write_histograms(output_file, histograms)
             success(f"Completed: {output_filename}")
-        self.process_comparisons()
 
     def create_histograms(self, REvents, hist_config):
         """Create histograms for a given configuration"""
@@ -119,18 +132,12 @@ class Analysis:
     def _add_new_variables(self, REvents):
         """Add new variables to the RDataFrame as defined in configuration"""
         df = REvents
-        
-        # Add single new_variable if defined
+        variables = self.config.new_variables
         if self.config.new_variable:
-            print(f"  Creating new variable: {self.config.new_variable.name} = {self.config.new_variable.expression}")
-            df = df.Define(self.config.new_variable.name, self.config.new_variable.expression)
-        
-        # Add multiple new_variables if defined
-        if self.config.new_variables:
-            for new_var in self.config.new_variables:
-                print(f"  Creating new variable: {new_var.name} = {new_var.expression}")
-                df = df.Define(new_var.name, new_var.expression)
-        
+            variables = [self.config.new_variable, *variables]
+        for variable in variables:
+            info(f"Creating new variable: {variable.name} = {variable.expression}")
+            df = df.Define(variable.name, variable.expression)
         return df
 
     def _create_filters(self, REvents):

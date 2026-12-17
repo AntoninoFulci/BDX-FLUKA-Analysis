@@ -7,12 +7,12 @@ A configuration-driven Python framework for analyzing particle simulation data s
 Typical analysis outputs include energy spectra, spatial maps and comparisons between configurations:
 
 <div align="center">
-  <img src="imgs/01_plot1d.png" width="300" alt="Example energy spectrum">
-  <img src="imgs/02_plot2d.png" width="300" alt="Example spatial distribution">
+  <img src="docs/figures/01_plot1d.png" width="300" alt="Example energy spectrum">
+  <img src="docs/figures/02_plot2d.png" width="300" alt="Example spatial distribution">
 </div>
 
 <div align="center">
-  <img src="imgs/03_plot1d_comparison.png" width="605" alt="Example comparison of simulated neutron spectra">
+  <img src="docs/figures/03_plot1d_comparison.png" width="605" alt="Example comparison of simulated neutron spectra">
 </div>
 
 ### Key Features
@@ -45,7 +45,9 @@ BDX-FLUKA-Analysis/
 │   ├── term_logging.py           # Terminal output
 │   └── utils.py                  # ROOT setup and units
 ├── configs/examples/             # Analysis and comparison templates
-├── imgs/                         # README figures
+├── docs/figures/                 # README figures
+├── tests/                        # Synthetic ROOT fixtures and regression tests
+├── graphify-out/                 # Knowledge graph, HTML viewer and report
 └── README.md
 ```
 
@@ -68,6 +70,19 @@ python3 -m pip install numpy pint pyyaml scipy pandas openpyxl tabulate
 ```
 
 Input files must contain an `Events` tree and a `RunSummary` tree. Analysis uses the configured particle, surface, coordinate, variable and weight branches; the run summary reads `TotEvents`, `AvgTime`, `StartTime` and `TotTime`.
+
+### Regression Tests and Code Map
+
+With PyROOT and the packages above available, run the tests from the repository root:
+
+```bash
+python3 -m pip install pytest
+python3 -m pytest -q
+```
+
+Tests generate small ROOT files in temporary directories. No simulation dataset is required.
+
+Open [graph.html](graphify-out/graph.html) locally to explore the code, tests and examples. [GRAPH_REPORT.md](graphify-out/GRAPH_REPORT.md) summarizes the connections. [graph.json](graphify-out/graph.json) contains the machine-readable graph.
 
 ### Quick Start
 
@@ -121,9 +136,9 @@ python3 run_analysis.py --config-dir ./my_configs
 python3 -m src.analysis --help
 ```
 
-PDF and statistics export are enabled by default. The `--no-save-*` flags control post-analysis exports; comparison plots and their statistics are generated directly by each comparison. A comparison's explicit `output_directory` takes precedence over the CLI output directory.
+PDF and statistics export are enabled by default and use only ROOT files written by the current configuration. Standalone comparisons leave analysis exports untouched. The `--no-save-*` flags control post-analysis exports; comparison plots and their statistics are generated directly by each comparison. A comparison's explicit `output_directory` takes precedence over the CLI output directory.
 
-When `simulation_summary.root` exists, its EOT is reused with a warning: input identity is not verified. After changing datasets, use a new output directory or `--remove-runsummary`.
+When `simulation_summary.root` exists, its EOT is reused with a warning: input identity is not verified. After changing datasets, use a new output directory or `--remove-runsummary`. EOT must be finite and positive. Each ROOT file replaces its previous version only after a successful write and close. A failed rebuild leaves the previous summary in place. Retry with `--remove-runsummary` before using the new dataset.
 
 ---
 
@@ -230,7 +245,7 @@ Multiple IDs can share one analysis: `particle_id: [3, 4]` combines electrons an
 
 ### Energy Range Configuration
 
-Energies are in **GeV**. Every histogram configuration produces a linearly binned spectrum. `also_log_bins: true` adds a logarithmically binned spectrum; its minimum energy must be positive.
+Energies are in **GeV**. Use finite bounds with `min_energy < max_energy` and a positive integer `n_bins`. Every histogram configuration produces a linearly binned spectrum. `also_log_bins: true` adds a logarithmically binned spectrum; its minimum energy must be positive.
 
 ```yaml
 histograms:
@@ -249,7 +264,7 @@ Histogram names use the particle and surface names, for example `neutrons_h1_det
 The new feature figures below use deterministic **synthetic demonstration data**, processed through this framework. They illustrate behavior, not physical predictions.
 
 <div align="center">
-  <img src="imgs/04_energy_binning.png" width="800" alt="Linear and logarithmic bins for the same derived kinetic-energy variable">
+  <img src="docs/figures/04_energy_binning.png" width="800" alt="Linear and logarithmic bins for the same derived kinetic-energy variable">
 </div>
 
 ### Surface Analysis Configuration
@@ -278,10 +293,10 @@ surfaces:
     spatial_analysis: true
 ```
 
-Set `spatial_analysis: false` to keep spectra without a 2D map.
+Set `spatial_analysis: false` to keep spectra without a 2D map. When all maps are disabled, the energy ranges share one pass over the Events tree. With maps enabled, ROOT processes one range at a time to limit memory use.
 
 <div align="center">
-  <img src="imgs/05_surface_axes.png" width="800" alt="XY and YZ maps selected by surface coordinate ranges">
+  <img src="docs/figures/05_surface_axes.png" width="800" alt="XY and YZ maps selected by surface coordinate ranges">
 </div>
 
 #### Box Volume Analysis
@@ -289,7 +304,7 @@ Set `spatial_analysis: false` to keep spectra without a 2D map.
 A `box_surfaces` entry generates spectra and optional spatial maps for all six faces. The example in the complete configuration above produces:
 
 <div align="center">
-  <img src="imgs/06_box_faces.png" width="850" alt="Spatial distributions on the six configured box faces">
+  <img src="docs/figures/06_box_faces.png" width="850" alt="Spatial distributions on the six configured box faces">
 </div>
 
 Face names are `front_face`, `back_face`, `right_face`, `left_face`, `top_face` and `bottom_face`. For example: `neutrons_h1_detector_box_front_face_log`. Events are assigned using the configured surface ID and exact face-coordinate values, so bounds must match the simulation geometry.
@@ -394,7 +409,7 @@ new_variable:
 Run separate configurations for distinct species and compare their outputs. In this example the combined electron/positron spectrum uses `[3, 4]`:
 
 <div align="center">
-  <img src="imgs/07_multi_particle.png" width="605" alt="Weighted neutron, photon and combined electron-positron spectra">
+  <img src="docs/figures/07_multi_particle.png" width="605" alt="Weighted neutron, photon and combined electron-positron spectra">
 </div>
 
 ### 3. Statistical Weighting
@@ -415,7 +430,7 @@ particle:
 This fragment assumes `EKin` has also been defined. A literal `weight: '1.0'` is not a column name and cannot be used directly.
 
 <div align="center">
-  <img src="imgs/08_statistical_weights.png" width="605" alt="Same neutron events with statistical weights and uniform weights">
+  <img src="docs/figures/08_statistical_weights.png" width="605" alt="Same neutron events with statistical weights and uniform weights">
 </div>
 
 ### 4. Flexible Output Naming
@@ -428,7 +443,7 @@ output:
   include_timestamp: true
 ```
 
-PDF and statistics discovery follows the same naming template, including custom separators, subdirectories and timestamps. Energies are formatted strings with units; `n_bins` is an integer. Keep both `{min_energy}` and `{max_energy}` for energy-range sorting and labels. The default template remains `{base_name}_{particle_name}_{n_bins}bins_{min_energy}_{max_energy}.root`.
+The CLI uses the actual output filenames and configured energy bounds for PDF and statistics export. Standalone directory discovery follows the same naming template, including custom separators, subdirectories and timestamps. Energies are formatted strings with units; `n_bins` is an integer. Keep both `{min_energy}` and `{max_energy}` for energy-range sorting and labels. The default template remains `{base_name}_{particle_name}_{n_bins}bins_{min_energy}_{max_energy}.root`.
 
 ### 5. Histogram Comparison
 
@@ -456,11 +471,11 @@ smooth_line_width: 2
 Modes are `off` (default), `overlay` (faint original plus bold smoothed curve) and `replace` (smoothed curve only). `smooth_hists` accepts zero-based input indices or exact labels; omit it to smooth all curves. Smoothing is Gaussian in log-content space, skips empty bins and clips to the filled range, optionally limited by `smooth_x_max`.
 
 <div align="center">
-  <img src="imgs/09_smoothing_overlay.png" width="300" alt="Selective smoothing in overlay mode">
-  <img src="imgs/10_smoothing_replace.png" width="300" alt="Selective smoothing in replace mode">
+  <img src="docs/figures/09_smoothing_overlay.png" width="300" alt="Selective smoothing in overlay mode">
+  <img src="docs/figures/10_smoothing_replace.png" width="300" alt="Selective smoothing in replace mode">
 </div>
 
-Left: overlay. Right: replace. The blue reference is unselected in both. Sigma is measured in histogram bins. These curves are for visualization: integral conservation is not guaranteed, and smoothed clones retain the original bin errors rather than propagated smoothing uncertainties.
+Left: overlay. Right: replace. The blue reference is unselected in both. Sigma is measured in histogram bins and must be finite and nonnegative. Zero keeps positive bin contents unchanged within the selected range. Automatic Y maxima include the smoothed curves in the visible X range. Explicit limits take precedence. These curves are for visualization: integral conservation is not guaranteed, and smoothed clones retain the original bin errors rather than propagated smoothing uncertainties.
 
 ### 7. Selective Rebin and Multiple Variants
 
@@ -477,8 +492,8 @@ smoothing_sigma: 2
 A scalar such as `rebin: 5` retains the configured output name. A list produces separate figures with suffixes `_rebin5`, `_rebin10`, etc., including corresponding Excel files and optional `.C` macros. Even a one-element list adds the suffix. Use `[1, 5, 10]` to include original binning; default is `1`. Every variant starts from the original data.
 
 <div align="center">
-  <img src="imgs/11_rebin5.png" width="300" alt="Factor 5 applied to selected spectra before smoothing">
-  <img src="imgs/12_rebin10.png" width="300" alt="Factor 10 applied to selected spectra before smoothing">
+  <img src="docs/figures/11_rebin5.png" width="300" alt="Factor 5 applied to selected spectra before smoothing">
+  <img src="docs/figures/12_rebin10.png" width="300" alt="Factor 10 applied to selected spectra before smoothing">
 </div>
 
 Left: factor 5. Right: factor 10. Blue keeps its original binning; the other curves are rebinned before smoothing. `rebin_hists` and `smooth_hists` are independent. Sigma stays constant across variants and counts each curve's bins after any rebin.
@@ -492,11 +507,11 @@ Density normalization is preserved: multiply contents/errors by original bin wid
 Analysis writes a statistics workbook with yields, uncertainties, detector names and energy ranges. Spatial TH2 maps take precedence over 1D spectra for each detector: maps are summed without pixel-area weighting; 1D differential spectra are integrated with bin widths. Only regular bins enter these yields.
 
 <div align="center">
-  <img src="imgs/13_statistics.png" width="800" alt="Statistics exported from the synthetic surface and box analysis">
+  <img src="docs/figures/13_statistics.png" width="800" alt="Statistics exported from the synthetic surface and box analysis">
 </div>
 
 Each comparison also creates its own workbook using original unsmoothed spectra. Rebin variants retain identical statistics. Save ROOT macros with `--save-macro` to reproduce and edit the plotted canvas in ROOT. Results are normalized to EOT, and run timing is stored in `simulation_summary.root`.
 
 ---
 
-*Last updated: October 2026*
+*Last updated: December 2026*

@@ -1,11 +1,15 @@
-import numpy as np
 import datetime
+import math
 from dataclasses import dataclass, field
-from typing import List, Dict, Tuple, Optional, Any, Union, Set
-from pathlib import Path
 from glob import escape
+from pathlib import Path
 from string import Formatter
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
+
+import numpy as np
+
 from .utils import format_energy
+
 
 @dataclass
 class ComparisonConfig:
@@ -212,12 +216,22 @@ class HistogramConfig:
     min_energy: float
     max_energy: float
     also_log_bins: bool = False
+
+    def __post_init__(self):
+        if isinstance(self.n_bins, bool) or not isinstance(self.n_bins, int) or self.n_bins <= 0:
+            raise ValueError("n_bins must be a positive integer.")
+        if not all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+                   for value in (self.min_energy, self.max_energy)) or self.min_energy >= self.max_energy:
+            raise ValueError("Expected finite energy bounds with min_energy < max_energy.")
+        if self.also_log_bins and self.min_energy <= 0:
+            raise ValueError("Logarithmic bins require a positive min_energy.")
+
     @property
     def log_bins(self):
         if self.also_log_bins:
             return np.logspace(np.log10(self.min_energy), np.log10(self.max_energy), self.n_bins + 1)
         else:
-            return np.linspace(self.min_energy, self.max_energy, self.n_bins)
+            return np.linspace(self.min_energy, self.max_energy, self.n_bins + 1)
 
 @dataclass
 class NewVariableConfig:
@@ -304,7 +318,7 @@ class AnalysisConfig:
     surfaces: List[SurfaceConfig] = field(default_factory=list)
     histograms: List[HistogramConfig] = field(default_factory=list)
     output: OutputConfig = field(default_factory=OutputConfig)
-    remove_runsummary: bool = False  # Remove existing simulation_summary.root before analysis starts
+    remove_runsummary: bool = False  # Recompute the cached EOT on this run
     box_surfaces: List[BoxSurfaceConfig] = field(default_factory=list)
     new_variable: Optional[NewVariableConfig] = None
     new_variables: List[NewVariableConfig] = field(default_factory=list)
@@ -312,8 +326,9 @@ class AnalysisConfig:
     comparisons: List[ComparisonConfig] = field(default_factory=list)
     @classmethod
     def from_file(cls, config_path: Union[str, Path]) -> 'AnalysisConfig':
-        import yaml
         import json
+
+        import yaml
         config_path = Path(config_path)
         with open(config_path, 'r') as f:
             if config_path.suffix.lower() in ['.yaml', '.yml']:

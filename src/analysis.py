@@ -1,26 +1,18 @@
-#!/usr/bin/env python3
 """
 Unified analysis CLI: processes configs, runs analysis, and handles exports.
 """
 
-import sys
-import os
-import glob
 import argparse
-from typing import List, Optional, Set, Tuple
+import glob
+import os
+import sys
+from pathlib import Path
+from typing import List, Optional, Set
 
 from .config import AnalysisConfig
 from .core import Analysis
-from .term_logging import section, info, success, warn, error, step, table_box
-
-try:
-    from .export_histograms import (
-        export_all_analysis_histograms_to_pdf,
-        export_histogram_statistics_to_excel,
-    )
-except Exception:
-    export_all_analysis_histograms_to_pdf = None
-    export_histogram_statistics_to_excel = None
+from .export_histograms import Exporter
+from .term_logging import error, info, section, success, table_box, warn
 
 
 def find_config_files(config_dir: str) -> List[str]:
@@ -29,22 +21,7 @@ def find_config_files(config_dir: str) -> List[str]:
     for ext in config_extensions:
         pattern = os.path.join(config_dir, '**', ext)
         config_files.update(glob.glob(pattern, recursive=True))
-    return sorted(list(config_files))
-
-
-def _resolve_surface_dims(config: AnalysisConfig) -> Optional[Tuple[float, float, float, float]]:
-    try:
-        if getattr(config, 'surfaces', None) and len(config.surfaces) > 0:
-            surf = config.surfaces[0]
-            xl = getattr(surf, 'x_min', getattr(surf, 'xl', None))
-            xh = getattr(surf, 'x_max', getattr(surf, 'xh', None))
-            yl = getattr(surf, 'y_min', getattr(surf, 'yl', None))
-            yh = getattr(surf, 'y_max', getattr(surf, 'yh', None))
-            if xl is not None and xh is not None and yl is not None and yh is not None:
-                return (xl, xh, yl, yh)
-    except Exception:
-        return None
-    return None
+    return sorted(config_files)
 
 
 def process_single_config(config_path: str, args: argparse.Namespace, processed_configs: Optional[Set[str]] = None) -> bool:
@@ -91,47 +68,21 @@ def process_single_config(config_path: str, args: argparse.Namespace, processed_
 
         # Run analysis
         analyzer = Analysis(config, save_macro=bool(getattr(args, 'save_macro', False)))
-        analyzer.process_all_configs()
+        output_files = analyzer.process_all_configs()
+        if output_files and (args.save_pdf or args.save_hstat):
+            # Preserve the exact filenames (including timestamps) written by this run.
+            exporter = Exporter(
+                save_macro=analyzer.save_macro,
+                analysis_files=dict(zip(map(Path, output_files), config.histograms)),
+            )
+            if args.save_pdf:
+                section("PDF export")
+                exporter.export_all_analysis_files(config.output.directory)
+            if args.save_hstat:
+                section("Statistics export")
+                exporter.export_histogram_statistics(config.output.directory)
+
         success(f"Analysis completed successfully for {config_path}")
-
-        # Save histograms to PDF (default True; --no-save-pdf to skip)
-        if args.save_pdf and export_all_analysis_histograms_to_pdf:
-            section("PDF export")
-            step(f"Saving all histograms to PDF in {config.output.directory}/plots ...")
-            energy_ranges = [(hist.min_energy, hist.max_energy) for hist in config.histograms]
-            export_all_analysis_histograms_to_pdf(
-                config.output.directory,
-                particle_name=config.particle.name,
-                energy_ranges=energy_ranges,
-                save_macro=args.save_macro,
-                output_config=config.output,
-            )
-            success("Histograms saved as PDF successfully.")
-        elif not args.save_pdf:
-            info("Skipping PDF export (disabled by flag).")
-        else:
-            warn("PDF export helper unavailable; histograms saved only as ROOT files.")
-
-        # Save histogram statistics to Excel (default True; --no-save-hstat to skip)
-        if args.save_hstat and export_histogram_statistics_to_excel:
-            section("Statistics export")
-            step(f"Saving histogram statistics to Excel in {config.output.directory} ...")
-            energy_ranges = [(hist.min_energy, hist.max_energy) for hist in config.histograms]
-            surface_dims = _resolve_surface_dims(config)
-            export_histogram_statistics_to_excel(
-                config.output.directory,
-                particle_name=config.particle.name,
-                energy_ranges=energy_ranges,
-                excel_filename="histogram_statistics.xlsx",
-                surface_dims=surface_dims,
-                output_config=config.output,
-            )
-            success("Histogram statistics saved as Excel file.")
-        elif not args.save_hstat:
-            info("Skipping histogram statistics export (disabled by flag).")
-        else:
-            warn("Statistics export helper unavailable; no Excel written.")
-
         return True
     except Exception as e:
         error(f"Error processing {config_path}: {str(e)}")
@@ -149,7 +100,7 @@ def main():
     parser.add_argument("--no-save-pdf", action="store_false", dest="save_pdf", default=True, help="Do not save all histograms to PDF after analysis")
     parser.add_argument("--save-macro", action="store_true", help="Also save each plot as ROOT macro (.C) when exporting PDFs")
     parser.add_argument("--no-save-hstat", action="store_false", dest="save_hstat", default=True, help="Do not save histogram statistics to Excel after analysis")
-    parser.add_argument("--remove-runsummary", action="store_true", dest="remove_runsummary", help="Remove existing simulation_summary.root before running the analysis")
+    parser.add_argument("--remove-runsummary", action="store_true", dest="remove_runsummary", help="Rebuild simulation_summary.root and replace it on success")
     parser.add_argument("--output-dir", help="Override output directory from config file")
     args = parser.parse_args()
 

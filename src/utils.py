@@ -1,7 +1,8 @@
-import sys
 import os
-import ROOT
+import sys
+
 import pint
+import ROOT
 
 # Initialize the unit registry
 ureg = pint.UnitRegistry()
@@ -60,10 +61,11 @@ def setup_root():
     # Try to import pyROOTUtils if available
     pyrootutils_path = os.getenv("PYROOTUTILS")
     if pyrootutils_path:
-        sys.path.append(pyrootutils_path)
+        if pyrootutils_path not in sys.path:
+            sys.path.append(pyrootutils_path)
         try:
-            from pyROOTUtils.root_set_style import set_style
             from pyROOTUtils.article_style import th1_style, th2_style
+            from pyROOTUtils.root_set_style import set_style
             stileh1 = th1_style()
             stileh2 = th2_style()
         except ImportError:
